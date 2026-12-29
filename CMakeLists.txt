@@ -55,6 +55,18 @@ target_include_directories(miniccl PUBLIC
 target_link_libraries(miniccl PUBLIC Threads::Threads PRIVATE meshgrad_options)
 set_target_properties(miniccl PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# ---------------------------------------------------------------------------
+# Zero-stall double-buffered AsyncCheckpointer + CRC32/SHA-256 + ETTR
+# ---------------------------------------------------------------------------
+add_library(meshgrad_ckpt STATIC
+  src/checkpoint/async_checkpointer.cpp
+)
+target_include_directories(meshgrad_ckpt PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_link_libraries(meshgrad_ckpt PUBLIC Threads::Threads PRIVATE meshgrad_options)
+set_target_properties(meshgrad_ckpt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # Shared C-ABI bridge library for Python ctypes / FFI (libminiccl_c.dylib / .so)
 add_library(miniccl_c SHARED
   src/miniccl/miniccl_c.cpp
@@ -62,7 +74,7 @@ add_library(miniccl_c SHARED
 target_include_directories(miniccl_c PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
-target_link_libraries(miniccl_c PRIVATE miniccl meshgrad_options)
+target_link_libraries(miniccl_c PRIVATE miniccl meshgrad_ckpt meshgrad_options)
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -73,4 +85,8 @@ if(MESHGRAD_BUILD_TESTS)
   add_executable(test_miniccl tests/test_miniccl.cpp)
   target_link_libraries(test_miniccl PRIVATE miniccl miniccl_c meshgrad_options)
   add_test(NAME test_miniccl COMMAND test_miniccl)
+
+  add_executable(test_checkpointer tests/test_checkpointer.cpp)
+  target_link_libraries(test_checkpointer PRIVATE meshgrad_ckpt miniccl_c meshgrad_options)
+  add_test(NAME test_checkpointer COMMAND test_checkpointer)
 endif()

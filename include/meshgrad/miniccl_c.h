@@ -86,6 +86,41 @@ int meshgrad_all_to_all_v(
 
 void meshgrad_unlink_shm(const char* rendezvous_id);
 
+/* -------------------------------------------------------------------------
+ * Double-buffered AsyncCheckpointer C ABI (for Python ctypes integration)
+ * ------------------------------------------------------------------------- */
+typedef struct meshgrad_ckpt meshgrad_ckpt_t;
+
+meshgrad_ckpt_t* meshgrad_ckpt_create(const char* root_dir, int fsync_enabled);
+void meshgrad_ckpt_destroy(meshgrad_ckpt_t* ckpt);
+
+/* Save a flat array of tensors asynchronously; writes foreground stall_ms into out_stall_ms. */
+int meshgrad_ckpt_save_async(
+    meshgrad_ckpt_t* ckpt,
+    uint64_t step,
+    int rank,
+    size_t num_tensors,
+    const char* const* names,
+    const void* const* ptrs,
+    const size_t* num_bytes,
+    double* out_stall_ms);
+
+int meshgrad_ckpt_wait_all(meshgrad_ckpt_t* ckpt);
+
+/* Verify a committed shard's CRC32 + SHA-256 and load tensor bytes into caller buffers. */
+int meshgrad_ckpt_load_verify(
+    const char* root_dir,
+    uint64_t step,
+    int rank,
+    size_t num_tensors,
+    const char* const* expected_names,
+    void* const* dst_ptrs,
+    const size_t* expected_bytes);
+
+int meshgrad_ckpt_find_latest(const char* root_dir, uint64_t* out_step);
+
+uint32_t meshgrad_crc32(const void* data, size_t len);
+
 const char* meshgrad_last_error(void);
 
 #ifdef __cplusplus
