@@ -90,3 +90,12 @@ if(MESHGRAD_BUILD_TESTS)
   target_link_libraries(test_checkpointer PRIVATE meshgrad_ckpt miniccl_c meshgrad_options)
   add_test(NAME test_checkpointer COMMAND test_checkpointer)
 endif()
+
+# ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
+option(MESHGRAD_BUILD_BENCHMARKS "Build C++ benchmark executables" ON)
+if(MESHGRAD_BUILD_BENCHMARKS)
+  add_executable(meshgrad_bench benchmarks/meshgrad_bench.cpp)
+  target_link_libraries(meshgrad_bench PRIVATE miniccl meshgrad_ckpt meshgrad_options)
+endif()

@@ -1,0 +1,23 @@
+{"traceEvents":[
+{"name":"thread_name","ph":"M","pid":1,"tid":0,"args":{"name":"miniccl Rank 0 (Collectives)"}},
+{"name":"thread_name","ph":"M","pid":0,"tid":1,"args":{"name":"TrainLoop (Foreground)"}},
+{"name":"thread_name","ph":"M","pid":0,"tid":2,"args":{"name":"AsyncCheckpointer (Background Writer)"}},
+{"name":"allreduce_rabenseifner_64KiB","cat":"miniccl","ph":"X","pid":1,"tid":0,"ts":348201,"dur":29.066,"args":{"bytes":65536,"N":4}},
+{"name":"allreduce_rabenseifner_64KiB","cat":"miniccl","ph":"X","pid":1,"tid":0,"ts":348241,"dur":30.875,"args":{"bytes":65536,"N":4}},
+{"name":"allreduce_rabenseifner_64KiB","cat":"miniccl","ph":"X","pid":1,"tid":0,"ts":348292,"dur":25.933,"args":{"bytes":65536,"N":4}},
+{"name":"allreduce_ring_1024KiB","cat":"miniccl","ph":"X","pid":1,"tid":0,"ts":413860,"dur":531.875,"args":{"bytes":1048576,"N":4}},
+{"name":"allreduce_ring_1024KiB","cat":"miniccl","ph":"X","pid":1,"tid":0,"ts":414416,"dur":505.147,"args":{"bytes":1048576,"N":4}},
+{"name":"allreduce_ring_1024KiB","cat":"miniccl","ph":"X","pid":1,"tid":0,"ts":414924,"dur":525.58,"args":{"bytes":1048576,"N":4}},
+{"name":"ckpt_sync_stall_step1","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":3.8636e+06,"dur":355601,"args":{"bytes":16777216}},
+{"name":"ckpt_snapshot_memcpy_step2","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":4.21921e+06,"dur":6705.26,"args":{"bytes":16777216,"slot":0}},
+{"name":"ckpt_bg_hash_write_fsync_step2","cat":"checkpoint","ph":"X","pid":0,"tid":2,"ts":4.226e+06,"dur":374055,"args":{"bytes":16777216}},
+{"name":"ckpt_sync_stall_step10","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":4.60012e+06,"dur":394498,"args":{"bytes":16777216}},
+{"name":"ckpt_sync_stall_step11","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":4.99462e+06,"dur":380071,"args":{"bytes":16777216}},
+{"name":"ckpt_sync_stall_step12","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":5.37471e+06,"dur":380702,"args":{"bytes":16777216}},
+{"name":"ckpt_snapshot_memcpy_step20","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":5.75542e+06,"dur":6594.31,"args":{"bytes":16777216,"slot":1}},
+{"name":"ckpt_bg_hash_write_fsync_step20","cat":"checkpoint","ph":"X","pid":0,"tid":2,"ts":5.7621e+06,"dur":380791,"args":{"bytes":16777216}},
+{"name":"ckpt_snapshot_memcpy_step21","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":6.14299e+06,"dur":4195.62,"args":{"bytes":16777216,"slot":0}},
+{"name":"ckpt_bg_hash_write_fsync_step21","cat":"checkpoint","ph":"X","pid":0,"tid":2,"ts":6.14728e+06,"dur":371517,"args":{"bytes":16777216}},
+{"name":"ckpt_snapshot_memcpy_step22","cat":"checkpoint","ph":"X","pid":0,"tid":1,"ts":6.51894e+06,"dur":4168.86,"args":{"bytes":16777216,"slot":1}},
+{"name":"ckpt_bg_hash_write_fsync_step22","cat":"checkpoint","ph":"X","pid":0,"tid":2,"ts":6.5232e+06,"dur":291035,"args":{"bytes":16777216}}
+]}
