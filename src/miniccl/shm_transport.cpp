@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <new>
@@ -27,8 +28,11 @@ namespace meshgrad {
 
 namespace {
 
-constexpr size_t kCacheLine = 128; // Apple Silicon M-series L1/L2 cache line size
+// 128B alignment avoids false sharing on both 64B Intel Xeon adjacent-line prefetch pairs
+// and 128B Apple Silicon L1/L2 cache lines.
+constexpr size_t kCacheLine = 128;
 constexpr uint32_t kNumSlots = 2;
+constexpr int kMaxWorldSize = 4096;
 constexpr uint64_t kArenaReadyMagic = 0x4D45534847524144ULL; // "MESHGRAD"
 
 inline void cpu_pause() noexcept {
@@ -40,7 +44,7 @@ inline void cpu_pause() noexcept {
 }
 
 inline void backoff(uint64_t spins) noexcept {
-  if (spins < 64) {
+  if (spins < 128) {
     cpu_pause();
   } else if (spins < 1024) {
     std::this_thread::yield();
@@ -49,8 +53,22 @@ inline void backoff(uint64_t spins) noexcept {
   }
 }
 
-inline size_t align_up(size_t value, size_t alignment) noexcept {
-  return (value + alignment - 1) & ~(alignment - 1);
+inline size_t checked_add(size_t a, size_t b, const char* what) {
+  if (b > std::numeric_limits<size_t>::max() - a) {
+    throw std::overflow_error(std::string("miniccl: integer overflow in ") + what);
+  }
+  return a + b;
+}
+
+inline size_t checked_mul(size_t a, size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error(std::string("miniccl: integer overflow in ") + what);
+  }
+  return a * b;
+}
+
+inline size_t align_up(size_t value, size_t alignment) {
+  return checked_add(value, alignment - 1, "align_up") & ~(alignment - 1);
 }
 
 uint64_t fnv1a_64(const std::string& s) noexcept {
@@ -99,29 +117,51 @@ struct ArenaLayout {
 };
 
 ArenaLayout compute_arena_layout(int world_size, size_t slot_bytes) {
+  if (world_size <= 0 || world_size > kMaxWorldSize) {
+    throw std::invalid_argument("miniccl: world_size out of supported range [1, 4096]");
+  }
   const size_t n = static_cast<size_t>(world_size);
-  const size_t num_channels = n * n;
+  const size_t num_channels = checked_mul(n, n, "num_channels");
   ArenaLayout layout;
   layout.slot_stride = align_up(std::max<size_t>(slot_bytes, 4096), kCacheLine);
   layout.channels_offset = align_up(sizeof(ArenaHeader), kCacheLine);
+  const size_t channels_bytes = checked_mul(num_channels, sizeof(SpscChannel), "channels_bytes");
   layout.data_offset =
-      align_up(layout.channels_offset + num_channels * sizeof(SpscChannel), kCacheLine);
-  layout.total_bytes = layout.data_offset + num_channels * kNumSlots * layout.slot_stride;
+      align_up(checked_add(layout.channels_offset, channels_bytes, "data_offset"), kCacheLine);
+  const size_t total_slots = checked_mul(num_channels, kNumSlots, "total_slots");
+  const size_t payload_bytes = checked_mul(total_slots, layout.slot_stride, "payload_bytes");
+  layout.total_bytes = checked_add(layout.data_offset, payload_bytes, "total_bytes");
+  if (layout.total_bytes > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+    throw std::overflow_error("miniccl: arena total_bytes exceeds off_t capacity");
+  }
   return layout;
 }
 
-void initialize_arena_memory(uint8_t* base, int world_size, const ArenaLayout& layout) {
-  auto* hdr = new (base) ArenaHeader();
-  hdr->world_size = static_cast<uint32_t>(world_size);
-  hdr->num_slots = kNumSlots;
-  hdr->slot_bytes = layout.slot_stride;
-  hdr->channels_offset = layout.channels_offset;
-  hdr->data_offset = layout.data_offset;
+void initialize_arena_memory(
+    uint8_t* base, int world_size, const ArenaLayout& layout, bool already_zeroed_shm = false) {
+  ArenaHeader* hdr = nullptr;
+  if (already_zeroed_shm) {
+    // Fresh O_CREAT|O_EXCL + ftruncate POSIX SHM is guaranteed zero-filled by POSIX.
+    // Avoid non-atomic writes to hdr->magic while peers may already be polling magic.load(acquire).
+    hdr = reinterpret_cast<ArenaHeader*>(base);
+    hdr->world_size = static_cast<uint32_t>(world_size);
+    hdr->num_slots = kNumSlots;
+    hdr->slot_bytes = layout.slot_stride;
+    hdr->channels_offset = layout.channels_offset;
+    hdr->data_offset = layout.data_offset;
+  } else {
+    hdr = new (base) ArenaHeader();
+    hdr->world_size = static_cast<uint32_t>(world_size);
+    hdr->num_slots = kNumSlots;
+    hdr->slot_bytes = layout.slot_stride;
+    hdr->channels_offset = layout.channels_offset;
+    hdr->data_offset = layout.data_offset;
 
-  const size_t num_channels = static_cast<size_t>(world_size) * static_cast<size_t>(world_size);
-  auto* channels = reinterpret_cast<SpscChannel*>(base + layout.channels_offset);
-  for (size_t i = 0; i < num_channels; ++i) {
-    new (&channels[i]) SpscChannel();
+    const size_t num_channels = static_cast<size_t>(world_size) * static_cast<size_t>(world_size);
+    auto* channels = reinterpret_cast<SpscChannel*>(base + layout.channels_offset);
+    for (size_t i = 0; i < num_channels; ++i) {
+      new (&channels[i]) SpscChannel();
+    }
   }
   // Release store publishes all initialized metadata and channels to joining ranks.
   hdr->magic.store(kArenaReadyMagic, std::memory_order_release);
@@ -232,6 +272,12 @@ class RingArenaTransport final : public Transport {
   void send(const void* buf, size_t bytes, int dst, uint32_t tag) override {
     if (bytes == 0) return;
     validate_peer(dst);
+    if (dst == rank_) {
+      throw std::invalid_argument("miniccl: blocking send() to self would deadlock; use sendrecv()");
+    }
+    if (buf == nullptr) {
+      throw std::invalid_argument("miniccl: send() buffer is null for non-zero bytes");
+    }
     const auto* src_ptr = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
     uint64_t spins = 0;
@@ -247,6 +293,12 @@ class RingArenaTransport final : public Transport {
   void recv(void* buf, size_t bytes, int src, uint32_t tag) override {
     if (bytes == 0) return;
     validate_peer(src);
+    if (src == rank_) {
+      throw std::invalid_argument("miniccl: blocking recv() from self would deadlock; use sendrecv()");
+    }
+    if (buf == nullptr) {
+      throw std::invalid_argument("miniccl: recv() buffer is null for non-zero bytes");
+    }
     auto* dst_ptr = static_cast<uint8_t*>(buf);
     size_t recvd = 0;
     uint64_t spins = 0;
@@ -267,16 +319,28 @@ class RingArenaTransport final : public Transport {
       size_t recv_bytes,
       int src,
       uint32_t tag) override {
-    if (send_bytes > 0) validate_peer(dst);
-    if (recv_bytes > 0) validate_peer(src);
+    if (send_bytes > 0) {
+      validate_peer(dst);
+      if (send_buf == nullptr) {
+        throw std::invalid_argument("miniccl: sendrecv() send_buf is null for non-zero send_bytes");
+      }
+    }
+    if (recv_bytes > 0) {
+      validate_peer(src);
+      if (recv_buf == nullptr) {
+        throw std::invalid_argument("miniccl: sendrecv() recv_buf is null for non-zero recv_bytes");
+      }
+    }
 
-    if (dst == rank_ && src == rank_) {
+    if ((send_bytes > 0 && dst == rank_) || (recv_bytes > 0 && src == rank_)) {
+      if (!(send_bytes > 0 && recv_bytes > 0 && dst == rank_ && src == rank_)) {
+        throw std::invalid_argument(
+            "miniccl: single-sided self sendrecv would deadlock");
+      }
       if (send_bytes != recv_bytes) {
         throw std::invalid_argument("miniccl: self sendrecv size mismatch");
       }
-      if (send_bytes > 0) {
-        std::memmove(recv_buf, send_buf, send_bytes);
-      }
+      std::memmove(recv_buf, send_buf, send_bytes);
       return;
     }
 
@@ -431,8 +495,13 @@ void set_tcp_nodelay(int fd) {
 void write_all_blocking(int fd, const void* buf, size_t n) {
   const auto* p = static_cast<const uint8_t*>(buf);
   size_t written = 0;
+#ifdef MSG_NOSIGNAL
+  constexpr int kFlags = MSG_NOSIGNAL;
+#else
+  constexpr int kFlags = 0;
+#endif
   while (written < n) {
-    ssize_t rc = ::send(fd, p + written, n - written, 0);
+    ssize_t rc = ::send(fd, p + written, n - written, kFlags);
     if (rc < 0) {
       if (errno == EINTR) continue;
       throw std::runtime_error("miniccl tcp: send failed: " + std::string(std::strerror(errno)));
@@ -466,14 +535,18 @@ class TcpMeshTransport final : public Transport {
         base_port_(base_port),
         peer_fds_(static_cast<size_t>(world_size), -1) {
     if (world_size_ <= 1) return;
-    establish_mesh();
-  }
-
-  ~TcpMeshTransport() override {
-    for (int fd : peer_fds_) {
-      if (fd >= 0) ::close(fd);
+    if (static_cast<uint32_t>(base_port_) + static_cast<uint32_t>(world_size_) > 65535U) {
+      throw std::invalid_argument("miniccl tcp: base_port + world_size exceeds 65535");
+    }
+    try {
+      establish_mesh();
+    } catch (...) {
+      close_all_peers();
+      throw;
     }
   }
+
+  ~TcpMeshTransport() override { close_all_peers(); }
 
   int rank() const noexcept override { return rank_; }
   int world_size() const noexcept override { return world_size_; }
@@ -493,11 +566,19 @@ class TcpMeshTransport final : public Transport {
 
   void send(const void* buf, size_t bytes, int dst, uint32_t tag) override {
     if (bytes == 0) return;
+    validate_peer(dst);
+    if (dst == rank_) {
+      throw std::invalid_argument("miniccl tcp: blocking send() to self would deadlock");
+    }
     sendrecv(buf, bytes, dst, nullptr, 0, rank_, tag);
   }
 
   void recv(void* buf, size_t bytes, int src, uint32_t tag) override {
     if (bytes == 0) return;
+    validate_peer(src);
+    if (src == rank_) {
+      throw std::invalid_argument("miniccl tcp: blocking recv() from self would deadlock");
+    }
     sendrecv(nullptr, 0, rank_, buf, bytes, src, tag);
   }
 
@@ -509,7 +590,23 @@ class TcpMeshTransport final : public Transport {
       size_t recv_bytes,
       int src,
       uint32_t /*tag*/) override {
-    if (send_bytes > 0 && dst == rank_ && recv_bytes > 0 && src == rank_) {
+    if (send_bytes > 0) {
+      validate_peer(dst);
+      if (send_buf == nullptr) {
+        throw std::invalid_argument("miniccl tcp: send_buf is null for non-zero send_bytes");
+      }
+    }
+    if (recv_bytes > 0) {
+      validate_peer(src);
+      if (recv_buf == nullptr) {
+        throw std::invalid_argument("miniccl tcp: recv_buf is null for non-zero recv_bytes");
+      }
+    }
+
+    if ((send_bytes > 0 && dst == rank_) || (recv_bytes > 0 && src == rank_)) {
+      if (!(send_bytes > 0 && recv_bytes > 0 && dst == rank_ && src == rank_)) {
+        throw std::invalid_argument("miniccl tcp: single-sided self sendrecv would deadlock");
+      }
       if (send_bytes != recv_bytes) {
         throw std::invalid_argument("miniccl tcp: self sendrecv size mismatch");
       }
@@ -524,6 +621,12 @@ class TcpMeshTransport final : public Transport {
     auto* r_ptr = static_cast<uint8_t*>(recv_buf);
     size_t sent = 0;
     size_t recvd = 0;
+
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
 
     while (sent < send_bytes || recvd < recv_bytes) {
       struct pollfd pfds[2];
@@ -554,9 +657,14 @@ class TcpMeshTransport final : public Transport {
         if (errno == EINTR) continue;
         throw std::runtime_error("miniccl tcp: poll failed");
       }
+      for (int i = 0; i < nfds; ++i) {
+        if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) {
+          throw std::runtime_error("miniccl tcp: socket error (POLLERR/POLLNVAL) during sendrecv");
+        }
+      }
 
       if (sent < send_bytes) {
-        ssize_t rc = ::send(tx_fd, s_ptr + sent, send_bytes - sent, 0);
+        ssize_t rc = ::send(tx_fd, s_ptr + sent, send_bytes - sent, kSendFlags);
         if (rc > 0) {
           sent += static_cast<size_t>(rc);
         } else if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -579,16 +687,43 @@ class TcpMeshTransport final : public Transport {
   std::shared_ptr<Transport> create_sub_transport(
       int new_rank,
       int new_world_size,
-      const std::string& /*sub_id*/,
-      int color,
-      uint64_t split_seq,
+      const std::string& sub_id,
+      int /*color*/,
+      uint64_t /*split_seq*/,
       size_t /*slot_bytes*/) override {
-    const uint16_t sub_port = static_cast<uint16_t>(
-        base_port_ + 64 * (split_seq + 1) + 16 * static_cast<uint16_t>(color & 0x3F));
+    // Hash sub_id into the unprivileged ephemeral port range [20000, 60000 - stride)
+    // aligned to max(world_size, 32) so disjoint sub-communicators never collide or wrap < 1024.
+    const uint32_t stride = static_cast<uint32_t>(std::max(world_size_, 32));
+    const uint32_t num_buckets = (60000U - 20000U) / stride;
+    const uint32_t bucket = static_cast<uint32_t>(fnv1a_64(sub_id) % num_buckets);
+    const uint16_t sub_port = static_cast<uint16_t>(20000U + bucket * stride);
     return make_tcp_transport(new_rank, new_world_size, host_, sub_port);
   }
 
  private:
+  void validate_peer(int peer) const {
+    if (peer < 0 || peer >= world_size_) {
+      throw std::out_of_range("miniccl tcp: peer rank out of bounds");
+    }
+  }
+
+  void close_all_peers() noexcept {
+    for (int& fd : peer_fds_) {
+      if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+      }
+    }
+  }
+
+  static void configure_peer_socket(int fd) {
+    set_tcp_nodelay(fd);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  }
+
   void establish_mesh() {
     // 1. Bind and listen on base_port_ + rank_ so all peers j > rank_ can connect.
     int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -644,7 +779,7 @@ class TcpMeshTransport final : public Transport {
             throw std::runtime_error(
                 "miniccl tcp: timed out connecting to rank " + std::to_string(peer));
           }
-          set_tcp_nodelay(fd);
+          configure_peer_socket(fd);
           int32_t my_id = rank_;
           write_all_blocking(fd, &my_id, sizeof(my_id));
           set_socket_nonblocking(fd, true);
@@ -657,7 +792,29 @@ class TcpMeshTransport final : public Transport {
 
     try {
       const int expected_accepts = world_size_ - 1 - rank_;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
       for (int i = 0; i < expected_accepts; ++i) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          throw std::runtime_error("miniccl tcp: timed out waiting for peer accept()");
+        }
+        const int remain_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        struct pollfd pfd{};
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        int ready = ::poll(&pfd, 1, std::max(1, remain_ms));
+        if (ready < 0) {
+          if (errno == EINTR) {
+            --i;
+            continue;
+          }
+          throw std::runtime_error("miniccl tcp: poll(listen_fd) failed");
+        }
+        if (ready == 0) {
+          throw std::runtime_error("miniccl tcp: timed out waiting for peer accept()");
+        }
+
         int cfd = ::accept(listen_fd, nullptr, nullptr);
         if (cfd < 0) {
           if (errno == EINTR) {
@@ -666,12 +823,18 @@ class TcpMeshTransport final : public Transport {
           }
           throw std::runtime_error("miniccl tcp: accept() failed");
         }
-        set_tcp_nodelay(cfd);
+        configure_peer_socket(cfd);
         int32_t peer_id = -1;
-        read_all_blocking(cfd, &peer_id, sizeof(peer_id));
-        if (peer_id <= rank_ || peer_id >= world_size_) {
+        try {
+          read_all_blocking(cfd, &peer_id, sizeof(peer_id));
+        } catch (...) {
           ::close(cfd);
-          throw std::runtime_error("miniccl tcp: unexpected peer_id during handshake");
+          throw;
+        }
+        if (peer_id <= rank_ || peer_id >= world_size_ ||
+            peer_fds_[static_cast<size_t>(peer_id)] >= 0) {
+          ::close(cfd);
+          throw std::runtime_error("miniccl tcp: unexpected or duplicate peer_id during handshake");
         }
         set_socket_nonblocking(cfd, true);
         peer_fds_[static_cast<size_t>(peer_id)] = cfd;
@@ -786,8 +949,9 @@ std::shared_ptr<Transport> make_posix_shm_transport(
   auto* hdr = reinterpret_cast<ArenaHeader*>(base);
 
   if (rank == 0) {
-    std::memset(base, 0, layout.total_bytes);
-    initialize_arena_memory(base, world_size, layout);
+    // Fresh POSIX SHM segment after O_CREAT|O_EXCL + ftruncate is guaranteed zero-filled;
+    // avoid non-atomic memset over hdr->magic while peers may already be polling magic.load(acquire).
+    initialize_arena_memory(base, world_size, layout, /*already_zeroed_shm=*/true);
   } else {
     uint64_t spins = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
@@ -797,6 +961,12 @@ std::shared_ptr<Transport> make_posix_shm_transport(
         throw std::runtime_error("miniccl shm: timed out waiting for arena initialization");
       }
       backoff(spins++);
+    }
+    if (hdr->world_size != static_cast<uint32_t>(world_size) ||
+        hdr->slot_bytes != layout.slot_stride) {
+      ::munmap(base, layout.total_bytes);
+      throw std::runtime_error(
+          "miniccl shm: mismatched world_size or slot_bytes between ranks on " + shm_name);
     }
   }
 

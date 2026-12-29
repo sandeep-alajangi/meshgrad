@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -107,6 +108,7 @@ struct Sha256Ctx {
   }
 
   void update(const uint8_t* data, size_t len) noexcept {
+    if (len == 0 || data == nullptr) return;
     total_len += len;
     size_t i = 0;
     if (block_len > 0) {
@@ -216,21 +218,21 @@ void write_str(std::vector<uint8_t>& out, const std::string& s) {
 }
 
 bool read_u32(const uint8_t* data, size_t len, size_t& off, uint32_t& v) {
-  if (off + sizeof(v) > len) return false;
+  if (off > len || sizeof(v) > len - off) return false;
   std::memcpy(&v, data + off, sizeof(v));
   off += sizeof(v);
   return true;
 }
 
 bool read_u64(const uint8_t* data, size_t len, size_t& off, uint64_t& v) {
-  if (off + sizeof(v) > len) return false;
+  if (off > len || sizeof(v) > len - off) return false;
   std::memcpy(&v, data + off, sizeof(v));
   off += sizeof(v);
   return true;
 }
 
 bool read_i64(const uint8_t* data, size_t len, size_t& off, int64_t& v) {
-  if (off + sizeof(v) > len) return false;
+  if (off > len || sizeof(v) > len - off) return false;
   std::memcpy(&v, data + off, sizeof(v));
   off += sizeof(v);
   return true;
@@ -238,7 +240,7 @@ bool read_i64(const uint8_t* data, size_t len, size_t& off, int64_t& v) {
 
 bool read_str(const uint8_t* data, size_t len, size_t& off, std::string& s) {
   uint32_t n = 0;
-  if (!read_u32(data, len, off, n) || off + n > len) return false;
+  if (!read_u32(data, len, off, n) || n > len - off) return false;
   s.assign(reinterpret_cast<const char*>(data + off), n);
   off += n;
   return true;
@@ -261,17 +263,23 @@ void fsync_file_path(const std::filesystem::path& p, bool enabled) {
 
 void write_file_atomic(
     const std::filesystem::path& target, const std::string& content, bool fsync_enabled) {
+  static std::atomic<uint64_t> tmp_seq{0};
   auto tmp = target;
-  tmp += ".tmp";
+  tmp += ".tmp." + std::to_string(::getpid()) + "." +
+         std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
   int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
   if (fd < 0) {
     throw std::runtime_error("AsyncCheckpointer: failed to open " + tmp.string());
   }
   try {
     write_all_fd(fd, content.data(), content.size());
-    if (fsync_enabled) ::fsync(fd);
+    if (fsync_enabled && ::fsync(fd) != 0) {
+      throw std::runtime_error("AsyncCheckpointer: fsync() failed on " + tmp.string());
+    }
   } catch (...) {
     ::close(fd);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
     throw;
   }
   ::close(fd);
@@ -281,6 +289,7 @@ void write_file_atomic(
 } // namespace
 
 uint32_t crc32_ieee(const void* data, size_t len) noexcept {
+  if (len == 0 || data == nullptr) return 0U;
   const auto& tbl = crc32_table();
   const auto* p = static_cast<const uint8_t*>(data);
   uint32_t crc = 0xFFFFFFFFU;
@@ -340,6 +349,19 @@ CheckpointSaveStats AsyncCheckpointer::save_async(
   const auto t0 = std::chrono::steady_clock::now();
   const double trace_start = trace_ ? trace_->now_us() : 0.0;
 
+  // Validate tensor descriptors and total payload size before claiming a slot.
+  size_t total_bytes = 0;
+  for (const auto& t : tensors) {
+    if (t.num_bytes > 0 && t.data == nullptr) {
+      throw std::invalid_argument(
+          "AsyncCheckpointer: tensor '" + t.name + "' has null data with non-zero num_bytes");
+    }
+    if (t.num_bytes > std::numeric_limits<size_t>::max() - total_bytes) {
+      throw std::overflow_error("AsyncCheckpointer: total tensor payload size overflow");
+    }
+    total_bytes += t.num_bytes;
+  }
+
   // 1. Acquire a free host-RAM staging slot (zero wait unless both slots are flushing).
   int slot_idx = 0;
   {
@@ -364,10 +386,25 @@ CheckpointSaveStats AsyncCheckpointer::save_async(
     slots_[slot_idx].state = HostSlot::State::Writing;
   }
 
-  // 2. Snapshot tensor bytes into host-RAM staging buffer WITHOUT holding mutex!
-  size_t total_bytes = 0;
-  for (const auto& t : tensors) total_bytes += t.num_bytes;
+  // RAII guard ensures any exception during host-RAM staging returns the slot to Free
+  // so wait_all() and ~AsyncCheckpointer() can never deadlock.
+  bool handed_off = false;
+  struct SlotRollbackGuard {
+    AsyncCheckpointer* self;
+    int idx;
+    bool* committed;
+    ~SlotRollbackGuard() {
+      if (!*committed) {
+        {
+          std::lock_guard<std::mutex> lock(self->mu_);
+          self->slots_[idx].state = HostSlot::State::Free;
+        }
+        self->cv_done_.notify_all();
+      }
+    }
+  } rollback_guard{this, slot_idx, &handed_off};
 
+  // 2. Snapshot tensor bytes into host-RAM staging buffer WITHOUT holding mutex!
   HostSlot& slot = slots_[slot_idx];
   slot.step = step;
   slot.rank = rank;
@@ -411,6 +448,7 @@ CheckpointSaveStats AsyncCheckpointer::save_async(
     std::lock_guard<std::mutex> lock(mu_);
     slot.state = HostSlot::State::Ready;
     ready_queue_.push_back(slot_idx);
+    handed_off = true;
   }
   cv_worker_.notify_one();
 
@@ -429,7 +467,16 @@ CheckpointSaveStats AsyncCheckpointer::save_sync(
   const double trace_start = trace_ ? trace_->now_us() : 0.0;
 
   size_t total_bytes = 0;
-  for (const auto& t : tensors) total_bytes += t.num_bytes;
+  for (const auto& t : tensors) {
+    if (t.num_bytes > 0 && t.data == nullptr) {
+      throw std::invalid_argument(
+          "AsyncCheckpointer: tensor '" + t.name + "' has null data with non-zero num_bytes");
+    }
+    if (t.num_bytes > std::numeric_limits<size_t>::max() - total_bytes) {
+      throw std::overflow_error("AsyncCheckpointer: total tensor payload size overflow");
+    }
+    total_bytes += t.num_bytes;
+  }
 
   std::vector<TensorMeta> metas;
   metas.reserve(tensors.size());
@@ -578,7 +625,9 @@ CheckpointSaveStats AsyncCheckpointer::flush_payload_to_disk(
     write_all_fd(fd, &hdr, sizeof(hdr));
     if (!meta_buf.empty()) write_all_fd(fd, meta_buf.data(), meta_buf.size());
     if (!payload.empty()) write_all_fd(fd, payload.data(), payload.size());
-    if (fsync_enabled_) ::fsync(fd);
+    if (fsync_enabled_ && ::fsync(fd) != 0) {
+      throw std::runtime_error("AsyncCheckpointer: fsync() failed on " + tmp_shard.string());
+    }
   } catch (...) {
     ::close(fd);
     throw;
@@ -652,6 +701,13 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
   res.rank = rank;
 
   const auto path = shard_file_path(root_dir, step, rank);
+  std::error_code sz_ec;
+  const uint64_t disk_size = std::filesystem::file_size(path, sz_ec);
+  if (sz_ec) {
+    res.error_message = "Checkpoint shard not found: " + path.string();
+    return res;
+  }
+
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     res.error_message = "Checkpoint shard not found: " + path.string();
@@ -676,14 +732,36 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
     return res;
   }
 
-  std::vector<uint8_t> meta_buf(hdr.meta_bytes);
+  if (hdr.step != step || hdr.rank != static_cast<uint32_t>(rank)) {
+    res.error_message =
+        "Header identity mismatch (expected step=" + std::to_string(step) +
+        ", rank=" + std::to_string(rank) + ", got step=" + std::to_string(hdr.step) +
+        ", rank=" + std::to_string(hdr.rank) + ")";
+    return res;
+  }
+
+  // Validate declared section sizes against actual on-disk file size before allocating.
+  if (hdr.meta_bytes > disk_size || hdr.payload_bytes > disk_size ||
+      sizeof(hdr) > disk_size - hdr.meta_bytes ||
+      hdr.payload_bytes != disk_size - sizeof(hdr) - hdr.meta_bytes) {
+    res.error_message = "Checkpoint shard size mismatch (truncated or trailing bytes)";
+    return res;
+  }
+
+  // Each serialized TensorMeta occupies at least 32 bytes (2 len u32 + ndim u32 + off/len u64 + crc u32).
+  if (hdr.num_tensors > hdr.meta_bytes / 32ULL) {
+    res.error_message = "Corrupted header: num_tensors exceeds metadata capacity";
+    return res;
+  }
+
+  std::vector<uint8_t> meta_buf(static_cast<size_t>(hdr.meta_bytes));
   if (hdr.meta_bytes > 0 && !in.read(reinterpret_cast<char*>(meta_buf.data()),
                                      static_cast<std::streamsize>(hdr.meta_bytes))) {
     res.error_message = "Truncated checkpoint metadata section";
     return res;
   }
 
-  std::vector<uint8_t> payload(hdr.payload_bytes);
+  std::vector<uint8_t> payload(static_cast<size_t>(hdr.payload_bytes));
   if (hdr.payload_bytes > 0 && !in.read(reinterpret_cast<char*>(payload.data()),
                                         static_cast<std::streamsize>(hdr.payload_bytes))) {
     res.error_message = "Truncated checkpoint payload section";
@@ -699,7 +777,7 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
     uint32_t ndim = 0;
     if (!read_str(meta_buf.data(), meta_buf.size(), off, m.name) ||
         !read_str(meta_buf.data(), meta_buf.size(), off, m.dtype) ||
-        !read_u32(meta_buf.data(), meta_buf.size(), off, ndim)) {
+        !read_u32(meta_buf.data(), meta_buf.size(), off, ndim) || ndim > 64U) {
       res.error_message = "Corrupted metadata table";
       return res;
     }
@@ -713,16 +791,21 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
     if (!read_u64(meta_buf.data(), meta_buf.size(), off, m.offset) ||
         !read_u64(meta_buf.data(), meta_buf.size(), off, m.num_bytes) ||
         !read_u32(meta_buf.data(), meta_buf.size(), off, m.crc32) ||
-        m.offset + m.num_bytes > payload.size()) {
+        m.offset > payload.size() || m.num_bytes > payload.size() - m.offset) {
       res.error_message = "Corrupted tensor bounds in metadata";
       return res;
     }
     metas.push_back(std::move(m));
   }
+  if (off != meta_buf.size()) {
+    res.error_message = "Corrupted metadata table (trailing unread bytes)";
+    return res;
+  }
 
   // Verify per-tensor CRC32 (pinpoints exact tensor affected by silent data corruption!)
   for (const auto& m : metas) {
-    const uint32_t got_crc = crc32_ieee(payload.data() + m.offset, m.num_bytes);
+    const uint8_t* ptr = m.num_bytes > 0 ? (payload.data() + m.offset) : nullptr;
+    const uint32_t got_crc = crc32_ieee(ptr, static_cast<size_t>(m.num_bytes));
     if (got_crc != m.crc32) {
       res.corrupted_tensor = m.name;
       res.error_message =
@@ -732,7 +815,8 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
   }
 
   // Verify full-shard IEEE CRC32
-  const uint32_t got_shard_crc = crc32_ieee(payload.data(), payload.size());
+  const uint32_t got_shard_crc =
+      crc32_ieee(payload.empty() ? nullptr : payload.data(), payload.size());
   if (got_shard_crc != hdr.payload_crc32) {
     res.error_message = "SDC detected: shard CRC32 mismatch";
     return res;
@@ -742,7 +826,7 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
   std::array<uint8_t, 32> expected_sha{};
   std::memcpy(expected_sha.data(), hdr.payload_sha256, 32);
   if (verify_sha256) {
-    const auto got_sha = sha256_bytes(payload.data(), payload.size());
+    const auto got_sha = sha256_bytes(payload.empty() ? nullptr : payload.data(), payload.size());
     if (got_sha != expected_sha) {
       res.error_message = "SDC detected: shard SHA-256 digest mismatch";
       return res;
@@ -769,10 +853,20 @@ CheckpointLoadResult AsyncCheckpointer::load_and_verify(
 }
 
 bool AsyncCheckpointer::find_latest_committed_step(
-    const std::filesystem::path& root_dir, uint64_t& out_step) {
+    const std::filesystem::path& root_dir, uint64_t& out_step, int expected_world_size) {
   if (!std::filesystem::exists(root_dir)) return false;
+  const int req_ranks = std::max(1, expected_world_size);
 
-  // Prefer atomically committed latest.json if present and valid.
+  auto step_is_complete = [&](const std::filesystem::path& dir) -> bool {
+    for (int r = 0; r < req_ranks; ++r) {
+      if (!std::filesystem::exists(dir / ("manifest_rank_" + std::to_string(r) + ".json"))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Prefer atomically committed latest.json if present and complete for all expected ranks.
   const auto latest_path = root_dir / "latest.json";
   if (std::filesystem::exists(latest_path)) {
     std::ifstream in(latest_path);
@@ -781,7 +875,7 @@ bool AsyncCheckpointer::find_latest_committed_step(
     if (pos != std::string::npos) {
       try {
         uint64_t step = std::stoull(content.substr(pos + 1));
-        if (std::filesystem::exists(step_dir_path(root_dir, step) / "manifest_rank_0.json")) {
+        if (step_is_complete(step_dir_path(root_dir, step))) {
           out_step = step;
           return true;
         }
@@ -790,14 +884,14 @@ bool AsyncCheckpointer::find_latest_committed_step(
     }
   }
 
-  // Fallback scan ignoring any uncommitted `.tmp` staging directories.
+  // Fallback scan ignoring any uncommitted `.tmp` staging directories or partial multi-rank steps.
   bool found = false;
   uint64_t best = 0;
   for (const auto& entry : std::filesystem::directory_iterator(root_dir)) {
     if (!entry.is_directory()) continue;
     const std::string name = entry.path().filename().string();
     if (name.rfind("step_", 0) != 0 || name.find(".tmp") != std::string::npos) continue;
-    if (!std::filesystem::exists(entry.path() / "manifest_rank_0.json")) continue;
+    if (!step_is_complete(entry.path())) continue;
     try {
       uint64_t step = std::stoull(name.substr(5));
       if (!found || step > best) {

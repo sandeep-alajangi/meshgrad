@@ -175,6 +175,18 @@ class RawFSDPModel(nn.Module):
             self._prefetch_pool.shutdown(wait=True)
             self._prefetch_pool = None
 
+    def __enter__(self) -> "RawFSDPModel":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def shard_param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
@@ -194,24 +206,32 @@ class RawFSDPModel(nn.Module):
 
         n_blocks = len(self.block_units)
         next_fut: Optional[Future] = None
-        if self.prefetch_overlap and n_blocks > 0:
-            next_fut = self._prefetch_pool.submit(self.block_units[0].prefetch_all_gather)
+        try:
+            if self.prefetch_overlap and self._prefetch_pool is not None and n_blocks > 0:
+                next_fut = self._prefetch_pool.submit(self.block_units[0].prefetch_all_gather)
 
-        for i, unit in enumerate(self.block_units):
-            prefetched = next_fut.result() if next_fut is not None else None
-            # Kick off AllGather for block i+1 (or head_unit) in parallel with block i compute!
-            if self.prefetch_overlap:
-                if i + 1 < n_blocks:
-                    next_fut = self._prefetch_pool.submit(
-                        self.block_units[i + 1].prefetch_all_gather
-                    )
-                else:
-                    next_fut = self._prefetch_pool.submit(self.head_unit.prefetch_all_gather)
-            else:
+            for i, unit in enumerate(self.block_units):
+                prefetched = next_fut.result() if next_fut is not None else None
                 next_fut = None
-            x = unit(x, prefetched_flat=prefetched)
+                # Kick off AllGather for block i+1 (or head_unit) in parallel with block i compute!
+                if self.prefetch_overlap and self._prefetch_pool is not None:
+                    if i + 1 < n_blocks:
+                        next_fut = self._prefetch_pool.submit(
+                            self.block_units[i + 1].prefetch_all_gather
+                        )
+                    else:
+                        next_fut = self._prefetch_pool.submit(self.head_unit.prefetch_all_gather)
+                x = unit(x, prefetched_flat=prefetched)
 
-        prefetched_head = next_fut.result() if next_fut is not None else None
+            prefetched_head = next_fut.result() if next_fut is not None else None
+            next_fut = None
+        finally:
+            if next_fut is not None:
+                try:
+                    next_fut.result()
+                except Exception:
+                    pass
+
         if self._seq_parallel and self._tp_pg is not None and self._tp_pg.world_size > 1:
             from .tensor_parallel import gather_from_sequence_parallel
 

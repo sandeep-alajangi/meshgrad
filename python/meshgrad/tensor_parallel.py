@@ -89,6 +89,10 @@ class _ReduceScatterToSequenceParallelRegion(torch.autograd.Function):
         if tp_pg is None or tp_pg.world_size <= 1:
             return x
         x_contig = x.contiguous()
+        if x_contig.shape[0] % tp_pg.world_size != 0:
+            raise ValueError(
+                f"Sequence length ({x_contig.shape[0]}) must be divisible by tp_size ({tp_pg.world_size})"
+            )
         out_shape = (x_contig.shape[0] // tp_pg.world_size,) + x_contig.shape[1:]
         out = torch.empty(out_shape, dtype=x_contig.dtype, device=x_contig.device)
         tp_pg.reduce_scatter(x_contig, out, ReduceOp.SUM, AllReduceAlgo.RING)
@@ -119,6 +123,10 @@ class _ScatterToSequenceParallelRegion(torch.autograd.Function):
         ctx.tp_pg = tp_pg
         if tp_pg is None or tp_pg.world_size <= 1:
             return x
+        if x.shape[0] % tp_pg.world_size != 0:
+            raise ValueError(
+                f"Sequence length ({x.shape[0]}) must be divisible by tp_size ({tp_pg.world_size})"
+            )
         return torch.chunk(x, tp_pg.world_size, dim=0)[tp_pg.rank].contiguous()
 
     @staticmethod

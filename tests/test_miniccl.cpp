@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -391,6 +392,95 @@ void test_alpha_beta_model() {
   CHECK(std::abs(fitted.bw_gbps - m.bw_gbps) < 1e-2, "AlphaBeta fit bw accuracy");
 }
 
+void test_adversarial_regressions() {
+  // 1. In-place all_to_all (send_buf == recv_buf) must not corrupt unread peer slices!
+  const int world = 4;
+  const size_t per_peer = 64;
+  std::vector<std::vector<int32_t>> inplace_out(static_cast<size_t>(world));
+  run_threaded_mesh(world, 4 * 1024, [&](Communicator& comm) {
+    const int r = comm.rank();
+    std::vector<int32_t> buf(static_cast<size_t>(world) * per_peer);
+    for (int dst = 0; dst < world; ++dst) {
+      for (size_t k = 0; k < per_peer; ++k) {
+        buf[static_cast<size_t>(dst) * per_peer + k] = r * 10000 + dst * 100 + static_cast<int32_t>(k);
+      }
+    }
+    comm.all_to_all(buf.data(), buf.data(), per_peer * sizeof(int32_t));
+    inplace_out[static_cast<size_t>(r)] = std::move(buf);
+  });
+  for (int r = 0; r < world; ++r) {
+    for (int src = 0; src < world; ++src) {
+      for (size_t k = 0; k < per_peer; ++k) {
+        int32_t expected = src * 10000 + r * 100 + static_cast<int32_t>(k);
+        CHECK(inplace_out[static_cast<size_t>(r)][static_cast<size_t>(src) * per_peer + k] == expected,
+              "In-place all_to_all aliasing mismatch");
+      }
+    }
+  }
+
+  // 2. Communicator::split() after reset_stats() must generate distinct sub-communicators
+  run_threaded_mesh(4, 8 * 1024, [&](Communicator& world_comm) {
+    const int r = world_comm.rank();
+    auto sub1 = world_comm.split(r / 2, r);
+    world_comm.reset_stats();
+    auto sub2 = world_comm.split(r / 2, r);
+    CHECK(sub1->rendezvous_id() != sub2->rendezvous_id(),
+          "split() after reset_stats() must not collide sub_id");
+    float a = static_cast<float>(r + 1);
+    float b = static_cast<float>(r + 10);
+    sub1->all_reduce(&a, 1, ReduceOp::Sum, AllReduceAlgo::Ring);
+    sub2->all_reduce(&b, 1, ReduceOp::Sum, AllReduceAlgo::Ring);
+    CHECK(std::abs(a - (r < 2 ? 3.0f : 7.0f)) < 1e-6f, "sub1 after reset_stats");
+    CHECK(std::abs(b - (r < 2 ? 21.0f : 25.0f)) < 1e-6f, "sub2 after reset_stats");
+  });
+
+  // 3. Self-send / self-recv rejection & layout overflow protection
+  bool threw_overflow = false;
+  try {
+    (void)Communicator::create_in_process_mesh(4, std::numeric_limits<size_t>::max() - 16);
+  } catch (const std::overflow_error&) {
+    threw_overflow = true;
+  }
+  CHECK(threw_overflow, "Huge slot_bytes must throw std::overflow_error");
+
+  auto comms = Communicator::create_in_process_mesh(2, 4096);
+  bool threw_self_send = false;
+  try {
+    int x = 1;
+    comms[0]->send(&x, sizeof(x), 0, 1);
+  } catch (const std::invalid_argument&) {
+    threw_self_send = true;
+  }
+  CHECK(threw_self_send, "Blocking self-send must throw invalid_argument");
+
+  // 4. TCP sub-communicator split (verifies ephemeral port bucketing & no collisions)
+  const uint16_t base_port = static_cast<uint16_t>(36500 + (getpid() % 4000));
+  std::vector<float> tcp_sub_res(4, 0.0f);
+  std::vector<std::thread> threads;
+  std::vector<std::exception_ptr> errs(4);
+  for (int r = 0; r < 4; ++r) {
+    threads.emplace_back([&, r]() {
+      try {
+        auto comm = Communicator::create_tcp(r, 4, "127.0.0.1", base_port);
+        auto sub = comm->split(r % 2, r);
+        float v = static_cast<float>(r + 1);
+        sub->all_reduce(&v, 1, ReduceOp::Sum, AllReduceAlgo::Ring);
+        tcp_sub_res[static_cast<size_t>(r)] = v;
+      } catch (...) {
+        errs[static_cast<size_t>(r)] = std::current_exception();
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  for (int r = 0; r < 4; ++r) {
+    if (errs[static_cast<size_t>(r)]) std::rethrow_exception(errs[static_cast<size_t>(r)]);
+  }
+  CHECK(std::abs(tcp_sub_res[0] - 4.0f) < 1e-6f && std::abs(tcp_sub_res[2] - 4.0f) < 1e-6f,
+        "TCP split group 0");
+  CHECK(std::abs(tcp_sub_res[1] - 6.0f) < 1e-6f && std::abs(tcp_sub_res[3] - 6.0f) < 1e-6f,
+        "TCP split group 1");
+}
+
 } // namespace
 
 int main() {
@@ -424,6 +514,9 @@ int main() {
 
   test_alpha_beta_model();
   std::cout << "[PASS] Analytical alpha-beta model invariants\n";
+
+  test_adversarial_regressions();
+  std::cout << "[PASS] Adversarial regressions (in-place All-to-All, split after reset_stats, overflow, self-send, TCP split)\n";
 
   if (g_failures > 0) {
     std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";

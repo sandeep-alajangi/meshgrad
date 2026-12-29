@@ -528,3 +528,82 @@ def test_rank_kill_elastic_restart_from_async_checkpoint():
         assert len(combined_losses) == 6
         max_diff = max(abs(a - b) for a, b in zip(combined_losses, baseline_losses))
         assert max_diff < 1e-4, f"Elastic restart loss parity diff={max_diff}"
+
+
+def _worker_pp_schedule(
+    rank: int,
+    world_size: int,
+    rdv: str,
+    num_microbatches: int,
+    schedule: str,
+    lr: float,
+    steps: int,
+    q: mp.Queue,
+) -> None:
+    torch.set_num_threads(1)
+    global_batch = 8
+    seq_len = 16
+    cfg, ref_model, batches = _make_deterministic_problem(
+        seed=42, steps=steps, global_batch=global_batch, seq_len=seq_len
+    )
+    pp_pg = ProcessGroup.create_shm(rank, world_size, rdv)
+    try:
+        stage = MiniGPTStage(cfg, stage_rank=rank, pp_size=world_size)
+        stage.load_from_full_model(ref_model)
+        opt = ShardedAdamW(stage.parameters(), lr=lr, weight_decay=0.01)
+        mb_size = global_batch // num_microbatches
+        engine = Pipeline1F1BEngine(
+            stage_module=stage, pp_pg=pp_pg, act_shape=(seq_len, mb_size, cfg.d_model)
+        )
+        losses: List[float] = []
+        max_inflight = 0
+        for x_global, y_global in batches:
+            opt.zero_grad()
+            mb_x = list(x_global.chunk(num_microbatches, dim=0)) if rank == 0 else None
+            mb_y = (
+                list(y_global.chunk(num_microbatches, dim=0))
+                if rank == world_size - 1
+                else None
+            )
+            loss_val, stats = engine.run_step(
+                mb_x, mb_y, num_microbatches=num_microbatches, schedule=schedule
+            )
+            opt.step()
+            losses.append(loss_val)
+            max_inflight = max(max_inflight, stats.max_inflight_activations)
+        q.put({"rank": rank, "losses": losses, "max_inflight": max_inflight})
+    finally:
+        pp_pg.close()
+
+
+def test_1f1b_vs_gpipe_activation_reduction_and_parity():
+    """Verify GPipe holds O(M)=8 activations on every stage while 1F1B holds O(P-r) with identical losses."""
+    baseline_losses, _ = _run_single_rank_baseline(steps=3, global_batch=8)
+    rdv_gp = f"pp4_gp_{os.getpid()}_{time.time_ns() % 100000}"
+    gp_res = {
+        r["rank"]: r
+        for r in _spawn_and_join(
+            _worker_pp_schedule,
+            4,
+            lambda r, q: (r, 4, rdv_gp, 8, "gpipe", 2e-3, 3, q),
+            expected_msgs=4,
+        )
+    }
+    rdv_1f = f"pp4_1f_{os.getpid()}_{time.time_ns() % 100000}"
+    f1b_res = {
+        r["rank"]: r
+        for r in _spawn_and_join(
+            _worker_pp_schedule,
+            4,
+            lambda r, q: (r, 4, rdv_1f, 8, "1f1b", 2e-3, 3, q),
+            expected_msgs=4,
+        )
+    }
+    assert max(abs(a - b) for a, b in zip(gp_res[0]["losses"], baseline_losses)) < 1e-4
+    assert max(abs(a - b) for a, b in zip(f1b_res[0]["losses"], gp_res[0]["losses"])) < 1e-5
+    # GPipe stores all M=8 microbatch activations simultaneously on every stage
+    for r in range(4):
+        assert gp_res[r]["max_inflight"] == 8
+        assert f1b_res[r]["max_inflight"] == 4 - r
+    # Disjoint forward/backward tag namespaces (regression test for M >= 101 collision)
+    assert Pipeline1F1BEngine.TAG_BWD - Pipeline1F1BEngine.TAG_FWD >= 1_000_000

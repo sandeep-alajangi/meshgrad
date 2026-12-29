@@ -34,10 +34,15 @@ class AsyncCheckpointerPy:
         except Exception:
             pass
 
+    def _require_open(self) -> None:
+        if not self._handle or not self._handle.value:
+            raise RuntimeError("AsyncCheckpointerPy is closed")
+
     def save_async(
         self, step: int, rank: int, state_dict: Dict[str, torch.Tensor]
     ) -> float:
         """Snapshot PyTorch tensors into C++ host-RAM double buffer; returns stall_ms."""
+        self._require_open()
         items = [(k, v.detach().cpu().contiguous()) for k, v in sorted(state_dict.items())]
         n = len(items)
         names_arr = (ctypes.c_char_p * n)(*[k.encode("utf-8") for k, _ in items])
@@ -60,6 +65,7 @@ class AsyncCheckpointerPy:
         return float(stall_ms.value)
 
     def wait_all(self) -> None:
+        self._require_open()
         rc = self._lib.meshgrad_ckpt_wait_all(self._handle)
         if rc != 0:
             raise RuntimeError(f"meshgrad_ckpt_wait_all failed: {_last_error(self._lib)}")
@@ -86,8 +92,11 @@ class AsyncCheckpointerPy:
         lib = load_miniccl_lib()
         items = [(k, v) for k, v in sorted(target_state_dict.items())]
         n = len(items)
-        # Ensure contiguous staging buffers for direct C++ memcpy
-        buffers = [t if t.is_contiguous() else t.contiguous() for _, t in items]
+        # Ensure contiguous CPU staging buffers for direct C++ memcpy
+        buffers = [
+            t if (t.is_cpu and t.is_contiguous()) else t.detach().cpu().contiguous()
+            for _, t in items
+        ]
         names_arr = (ctypes.c_char_p * n)(*[k.encode("utf-8") for k, _ in items])
         ptrs_arr = (ctypes.c_void_p * n)(*[ctypes.c_void_p(b.data_ptr()) for b in buffers])
         bytes_arr = (ctypes.c_size_t * n)(*[b.numel() * b.element_size() for b in buffers])
@@ -106,4 +115,4 @@ class AsyncCheckpointerPy:
         with torch.no_grad():
             for (_, orig), buf in zip(items, buffers):
                 if buf is not orig:
-                    orig.copy_(buf)
+                    orig.copy_(buf.to(device=orig.device))

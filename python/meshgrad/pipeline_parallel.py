@@ -39,8 +39,10 @@ class Pipeline1F1BEngine:
     Analytical bubble fraction: f_bubble = (P - 1) / (M + P - 1).
     """
 
-    TAG_FWD = 101
-    TAG_BWD = 202
+    # Disjoint high-bit tag namespaces prevent TAG_FWD + mb colliding with TAG_BWD + mb
+    # for arbitrary microbatch counts M (e.g. M >= 101).
+    TAG_FWD = 0x10000000
+    TAG_BWD = 0x20000000
 
     def __init__(
         self,
@@ -88,14 +90,22 @@ class Pipeline1F1BEngine:
         microbatch_inputs: Optional[List[torch.Tensor]],
         microbatch_targets: Optional[List[torch.Tensor]],
         num_microbatches: int,
+        schedule: str = "1f1b",
     ) -> Tuple[Optional[float], PipelineStepStats]:
         """
-        Execute one full 1F1B forward + backward pass over `num_microbatches`.
+        Execute one full forward + backward pass over `num_microbatches` using either:
+          - `schedule="1f1b"` (default): bounded O(P - stage_rank) peak in-flight activations
+          - `schedule="gpipe"`: all-forward then all-backward baseline (O(M) peak activations)
 
-        Returns (mean_loss on last stage [or broadcast loss], PipelineStepStats).
+        Returns (mean_loss broadcast to all stages, PipelineStepStats).
         Gradients are accumulated across all microbatches with exact 1/M scaling
         (and optional DP AllReduce(Avg) if dp_pg.world_size > 1).
         """
+        if num_microbatches < 1:
+            raise ValueError(f"num_microbatches must be >= 1, got {num_microbatches}")
+        if schedule not in ("1f1b", "gpipe"):
+            raise ValueError(f"Unknown pipeline schedule '{schedule}' (expected '1f1b' or 'gpipe')")
+
         P = self.pp_size
         M = num_microbatches
         r = self.stage_rank
@@ -146,9 +156,9 @@ class Pipeline1F1BEngine:
             if len(inflight) > max_inflight:
                 max_inflight = len(inflight)
 
-        def do_backward() -> None:
+        def do_backward(lifo: bool = False) -> None:
             nonlocal active_compute_s, comm_wait_s
-            mb, x_in, out_or_loss = inflight.popleft()
+            mb, x_in, out_or_loss = inflight.pop() if lifo else inflight.popleft()
             if self.is_last_stage:
                 tc0 = time.perf_counter()
                 out_or_loss.backward()
@@ -171,18 +181,25 @@ class Pipeline1F1BEngine:
                 self._send_bwd(x_in.grad, mb)
                 comm_wait_s += time.perf_counter() - tw0
 
-        # Phase 1: Warmup (forward-only)
-        for mb in range(num_warmup):
-            do_forward(mb)
+        if schedule == "gpipe":
+            # GPipe baseline: all M forwards (holding O(M) activations), then all M backwards (LIFO).
+            for mb in range(M):
+                do_forward(mb)
+            for _ in range(M):
+                do_backward(lifo=True)
+        else:
+            # Phase 1: Warmup (forward-only)
+            for mb in range(num_warmup):
+                do_forward(mb)
 
-        # Phase 2: 1F1B Steady-State (1 forward -> 1 backward)
-        for i in range(num_steady):
-            do_forward(num_warmup + i)
-            do_backward()
+            # Phase 2: 1F1B Steady-State (1 forward -> 1 backward)
+            for i in range(num_steady):
+                do_forward(num_warmup + i)
+                do_backward(lifo=False)
 
-        # Phase 3: Cooldown (drain remaining backward microbatches)
-        for _ in range(num_warmup):
-            do_backward()
+            # Phase 3: Cooldown (drain remaining backward microbatches)
+            for _ in range(num_warmup):
+                do_backward(lifo=False)
 
         # Sync across DP replicas if hybrid PP x DP is enabled
         if self.dp_pg is not None and self.dp_pg.world_size > 1:

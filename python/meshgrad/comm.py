@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import os
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -39,15 +40,23 @@ def load_miniccl_lib() -> ctypes.CDLL:
     candidates = []
     if env_path:
         candidates.append(Path(env_path))
-    for ext in ("dylib", "so"):
+    exts = ("dylib", "so") if sys.platform == "darwin" else ("so", "dylib")
+    for ext in exts:
         candidates.extend(
             [
                 repo_root / "build" / "release-native" / f"libminiccl_c.{ext}",
-                repo_root / "build" / "debug-asan" / f"libminiccl_c.{ext}",
-                repo_root / "build" / "debug-tsan" / f"libminiccl_c.{ext}",
                 repo_root / "build" / f"libminiccl_c.{ext}",
             ]
         )
+        # Only fall back to sanitizer builds on macOS or when explicitly requested via env,
+        # because dlopen()-ing libasan/libtsan .so into a non-sanitized Linux Python aborts.
+        if sys.platform == "darwin":
+            candidates.extend(
+                [
+                    repo_root / "build" / "debug-asan" / f"libminiccl_c.{ext}",
+                    repo_root / "build" / "debug-tsan" / f"libminiccl_c.{ext}",
+                ]
+            )
 
     lib_path = None
     for cand in candidates:
@@ -252,16 +261,28 @@ class ProcessGroup:
         except Exception:
             pass
 
+    def _require_open(self) -> None:
+        if not self._handle or not self._handle.value:
+            raise RuntimeError("ProcessGroup is closed")
+
+    @staticmethod
+    def _require_cpu(tensor: torch.Tensor, op: str) -> None:
+        if not tensor.is_cpu:
+            raise ValueError(f"miniccl {op} requires CPU tensors (got device={tensor.device})")
+
     def _check(self, rc: int, op: str) -> None:
         if rc != 0:
             raise RuntimeError(f"miniccl {op} failed (rc={rc}): {_last_error(self._lib)}")
 
     def barrier(self) -> None:
+        self._require_open()
         if self.world_size <= 1:
             return
         self._check(self._lib.meshgrad_barrier(self._handle), "barrier")
 
     def send(self, tensor: torch.Tensor, dst: int, tag: int = 0) -> None:
+        self._require_open()
+        self._require_cpu(tensor, "send")
         t = tensor.detach().contiguous()
         nbytes = t.numel() * t.element_size()
         self._check(
@@ -272,6 +293,8 @@ class ProcessGroup:
         )
 
     def recv(self, tensor: torch.Tensor, src: int, tag: int = 0) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(tensor, "recv")
         if not tensor.is_contiguous():
             raise ValueError("recv destination tensor must be contiguous")
         nbytes = tensor.numel() * tensor.element_size()
@@ -291,6 +314,9 @@ class ProcessGroup:
         src: int,
         tag: int = 0,
     ) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(send_tensor, "sendrecv")
+        self._require_cpu(recv_tensor, "sendrecv")
         s = send_tensor.detach().contiguous()
         if not recv_tensor.is_contiguous():
             raise ValueError("sendrecv destination tensor must be contiguous")
@@ -310,6 +336,8 @@ class ProcessGroup:
         return recv_tensor
 
     def broadcast(self, tensor: torch.Tensor, root: int = 0) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(tensor, "broadcast")
         if self.world_size <= 1:
             return tensor
         t = tensor if tensor.is_contiguous() else tensor.contiguous()
@@ -330,6 +358,8 @@ class ProcessGroup:
         op: ReduceOp = ReduceOp.SUM,
         algo: AllReduceAlgo = AllReduceAlgo.AUTO,
     ) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(tensor, "all_reduce")
         if self.world_size <= 1 or tensor.numel() == 0:
             return tensor
         t = tensor if tensor.is_contiguous() else tensor.contiguous()
@@ -361,6 +391,9 @@ class ProcessGroup:
         op: ReduceOp = ReduceOp.SUM,
         algo: AllReduceAlgo = AllReduceAlgo.RING,
     ) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(send_tensor, "reduce_scatter")
+        self._require_cpu(recv_tensor, "reduce_scatter")
         s = send_tensor.detach().contiguous()
         if not recv_tensor.is_contiguous():
             raise ValueError("reduce_scatter recv_tensor must be contiguous")
@@ -393,6 +426,9 @@ class ProcessGroup:
         recv_tensor: torch.Tensor,
         algo: AllReduceAlgo = AllReduceAlgo.RING,
     ) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(send_tensor, "all_gather")
+        self._require_cpu(recv_tensor, "all_gather")
         s = send_tensor.detach().contiguous()
         if not recv_tensor.is_contiguous():
             raise ValueError("all_gather recv_tensor must be contiguous")
@@ -420,10 +456,22 @@ class ProcessGroup:
     def all_to_all(
         self, send_tensor: torch.Tensor, recv_tensor: torch.Tensor
     ) -> torch.Tensor:
+        self._require_open()
+        self._require_cpu(send_tensor, "all_to_all")
+        self._require_cpu(recv_tensor, "all_to_all")
         s = send_tensor.detach().contiguous()
         if not recv_tensor.is_contiguous():
             raise ValueError("all_to_all recv_tensor must be contiguous")
         total_bytes = s.numel() * s.element_size()
+        recv_bytes = recv_tensor.numel() * recv_tensor.element_size()
+        if total_bytes != recv_bytes:
+            raise ValueError(
+                f"all_to_all byte mismatch: send={total_bytes} vs recv={recv_bytes}"
+            )
+        if total_bytes % self.world_size != 0:
+            raise ValueError(
+                f"all_to_all total_bytes ({total_bytes}) must be divisible by world_size ({self.world_size})"
+            )
         per_peer = total_bytes // self.world_size
         self._check(
             self._lib.meshgrad_all_to_all(

@@ -319,6 +319,7 @@ class Communicator {
   size_t auto_crossover_bytes_ = 256 * 1024;
   std::shared_ptr<Transport> transport_;
   CommStats stats_{};
+  uint64_t split_seq_ = 0;
   std::vector<uint8_t> scratch_;
 };
 

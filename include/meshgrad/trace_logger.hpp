@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -23,11 +26,11 @@ class TraceLogger {
     std::string args_json;
   };
 
-  TraceLogger() : origin_(std::chrono::steady_clock::now()) {}
+  TraceLogger() : origin_ns_(steady_now_ns()) {}
 
   [[nodiscard]] double now_us() const noexcept {
-    const auto now = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::micro>(now - origin_).count();
+    const int64_t delta_ns = steady_now_ns() - origin_ns_.load(std::memory_order_relaxed);
+    return static_cast<double>(delta_ns) * 1e-3;
   }
 
   void add_complete(
@@ -38,6 +41,8 @@ class TraceLogger {
       double start_us,
       double dur_us,
       std::string args_json = "") {
+    if (!std::isfinite(start_us)) start_us = 0.0;
+    if (!std::isfinite(dur_us) || dur_us < 0.0) dur_us = 0.0;
     std::lock_guard<std::mutex> lock(mu_);
     events_.push_back(Event{
         std::move(name),
@@ -64,7 +69,7 @@ class TraceLogger {
     std::lock_guard<std::mutex> lock(mu_);
     events_.clear();
     meta_names_.clear();
-    origin_ = std::chrono::steady_clock::now();
+    origin_ns_.store(steady_now_ns(), std::memory_order_relaxed);
   }
 
   void write_json(const std::string& path) const {
@@ -102,17 +107,39 @@ class TraceLogger {
     std::string name;
   };
 
+  static int64_t steady_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
   static std::string escape_json(const std::string& s) {
     std::string out;
     out.reserve(s.size());
-    for (char c : s) {
-      if (c == '"' || c == '\\') out.push_back('\\');
-      out.push_back(c);
+    for (unsigned char c : s) {
+      switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (c < 0x20U) {
+            char buf[7];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+            out += buf;
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+          break;
+      }
     }
     return out;
   }
 
-  std::chrono::steady_clock::time_point origin_;
+  std::atomic<int64_t> origin_ns_{0};
   mutable std::mutex mu_;
   std::vector<Event> events_;
   std::vector<ThreadMeta> meta_names_;

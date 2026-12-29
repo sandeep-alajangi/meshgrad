@@ -227,6 +227,94 @@ void test_ettr_model_and_tracker() {
   CHECK(std::abs(tracker.ettr() - expected) < 1e-6, "Empirical EttrTracker math");
 }
 
+void test_adversarial_checkpointer_and_trace_regressions() {
+  // 1. TraceLogger concurrent now_us() + clear() (TSan race regression) + control-char escaping
+  {
+    TraceLogger trace;
+    std::atomic<bool> stop{false};
+    std::thread reader([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        volatile double t = trace.now_us();
+        (void)t;
+      }
+    });
+    for (int i = 0; i < 200; ++i) {
+      trace.clear();
+      trace.add_complete("ev\n\t\"\\", "cat\r", 0, 1, 1.0, 2.0);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    auto dir = make_temp_dir("trace_esc");
+    auto p = dir / "trace.json";
+    trace.write_json(p.string());
+    std::ifstream in(p);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(content.find("\\n\\t\\\"\\\\") != std::string::npos, "TraceLogger JSON control escaping");
+    std::filesystem::remove_all(dir);
+  }
+
+  // 2. save_async null-data validation + zero-byte empty tensor + rank/step spoofing + multi-rank completeness
+  auto dir = make_temp_dir("adv_ckpt");
+  {
+    AsyncCheckpointer ckpt(dir, false);
+
+    // Null data with non-zero bytes must throw without wedging the slot
+    bool threw_null = false;
+    try {
+      std::vector<TensorView> bad = {{"bad", "float32", {4}, nullptr, 16}};
+      (void)ckpt.save_async(1, 0, bad);
+    } catch (const std::invalid_argument&) {
+      threw_null = true;
+    }
+    CHECK(threw_null, "save_async rejects null pointer with non-zero bytes");
+
+    // Empty tensor (num_bytes=0, data=nullptr) must round-trip cleanly without UBSan issues
+    std::vector<TensorView> empty_views = {{"empty_tensor", "float32", {0}, nullptr, 0}};
+    ckpt.save_async(2, 0, empty_views);
+    ckpt.wait_all();
+    auto empty_loaded = AsyncCheckpointer::load_and_verify(dir, 2, 0, true);
+    CHECK(empty_loaded.ok && empty_loaded.tensors.size() == 1 && empty_loaded.tensors[0].bytes.empty(),
+          "Empty tensor checkpoint round-trip");
+
+    // Rank/step spoofing: copying rank_0.mgckpt to rank_1.mgckpt MUST be rejected!
+    std::vector<float> w = {1.0f, 2.0f, 3.0f, 4.0f};
+    std::vector<TensorView> valid = {{"w", "float32", {4}, w.data(), w.size() * sizeof(float)}};
+    ckpt.save_async(4, 0, valid);
+    ckpt.save_async(4, 1, valid);
+    ckpt.wait_all();
+
+    auto r0_path = AsyncCheckpointer::shard_file_path(dir, 4, 0);
+    auto r1_path = AsyncCheckpointer::shard_file_path(dir, 4, 1);
+    std::filesystem::copy_file(r0_path, r1_path, std::filesystem::copy_options::overwrite_existing);
+    auto spoofed = AsyncCheckpointer::load_and_verify(dir, 4, 1, true);
+    CHECK(!spoofed.ok, "Swapped rank_0 -> rank_1 shard MUST be rejected by header identity check");
+
+    // Trailing garbage bytes appended to a valid shard MUST be rejected
+    {
+      std::ofstream app(r0_path, std::ios::binary | std::ios::app);
+      app << "EXTRA";
+    }
+    auto trailing = AsyncCheckpointer::load_and_verify(dir, 4, 0, true);
+    CHECK(!trailing.ok, "Shard with trailing garbage bytes MUST be rejected");
+
+    // Multi-rank completeness: step 10 commits rank 0 & 1; step 11 commits only rank 0 ->
+    // find_latest_committed_step(expected_world_size=2) must select step 10, not partial step 11!
+    ckpt.save_async(10, 0, valid);
+    ckpt.save_async(10, 1, valid);
+    ckpt.save_async(11, 0, valid);
+    ckpt.wait_all();
+
+    uint64_t latest_2rank = 0;
+    CHECK(AsyncCheckpointer::find_latest_committed_step(dir, latest_2rank, 2),
+          "Multi-rank latest step discovery");
+    CHECK(latest_2rank == 10,
+          "Multi-rank find_latest must skip incomplete step 11 (got " +
+              std::to_string(latest_2rank) + ")");
+  }
+  std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +337,9 @@ int main() {
 
   test_ettr_model_and_tracker();
   std::cout << "[PASS] Analytical Young-Daly ETTR model & empirical EttrTracker\n";
+
+  test_adversarial_checkpointer_and_trace_regressions();
+  std::cout << "[PASS] Adversarial regressions (TraceLogger TSan/JSON, null-data, empty tensor, rank spoof, trailing bytes, multi-rank completeness)\n";
 
   if (g_failures > 0) {
     std::cerr << "FAILED with " << g_failures << " assertion failure(s).\n";

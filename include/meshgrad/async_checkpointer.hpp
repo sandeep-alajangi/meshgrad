@@ -183,9 +183,12 @@ class AsyncCheckpointer {
       bool verify_sha256 = true);
 
   /// Scan `root_dir` and return the highest atomically committed step (ignores `.tmp`).
-  /// Returns 0 with `found=false` if no valid committed checkpoint exists.
+  /// When `expected_world_size > 1`, verifies that manifests for all ranks `[0, expected_world_size)`
+  /// exist before declaring a step committed. Returns false if no valid committed step exists.
   [[nodiscard]] static bool find_latest_committed_step(
-      const std::filesystem::path& root_dir, uint64_t& out_step);
+      const std::filesystem::path& root_dir,
+      uint64_t& out_step,
+      int expected_world_size = 1);
 
   [[nodiscard]] static std::filesystem::path step_dir_path(
       const std::filesystem::path& root_dir, uint64_t step);

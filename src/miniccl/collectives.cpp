@@ -215,10 +215,8 @@ std::unique_ptr<Communicator> Communicator::split(int color, int key) {
     }
   }
 
-  static std::atomic<uint64_t> global_split_seq{0};
-  // Use deterministic per-communicator call count so all ranks derive the identical split_seq!
-  const uint64_t split_seq = stats_.collective_calls;
-  (void)global_split_seq;
+  // Dedicated monotonic split counter ensures reset_stats() cannot cause sub-comm ID collisions.
+  const uint64_t split_seq = ++split_seq_;
 
   const std::string sub_id =
       rendezvous_id_ + "_s" + std::to_string(split_seq) + "_c" + std::to_string(color);
@@ -610,8 +608,11 @@ void Communicator::reduce_scatter(
     AllReduceAlgo algo) {
   ++stats_.collective_calls;
   if (recv_count == 0) return;
+  if (send_buf == nullptr || recv_buf == nullptr) {
+    throw std::invalid_argument("miniccl reduce_scatter: null buffer for non-zero recv_count");
+  }
   if (world_size_ <= 1) {
-    std::memcpy(recv_buf, send_buf, recv_count * sizeof(float));
+    std::memmove(recv_buf, send_buf, recv_count * sizeof(float));
     return;
   }
 
@@ -693,6 +694,9 @@ void Communicator::all_gather(
     const void* send_buf, void* recv_buf, size_t send_bytes, AllReduceAlgo algo) {
   ++stats_.collective_calls;
   if (send_bytes == 0) return;
+  if (send_buf == nullptr || recv_buf == nullptr) {
+    throw std::invalid_argument("miniccl all_gather: null buffer for non-zero send_bytes");
+  }
 
   auto* dst = static_cast<uint8_t*>(recv_buf);
   std::memmove(dst + static_cast<size_t>(rank_) * send_bytes, send_buf, send_bytes);
@@ -748,9 +752,24 @@ void Communicator::all_gather(
 void Communicator::all_to_all(const void* send_buf, void* recv_buf, size_t bytes_per_peer) {
   ++stats_.collective_calls;
   if (bytes_per_peer == 0) return;
+  if (send_buf == nullptr || recv_buf == nullptr) {
+    throw std::invalid_argument("miniccl all_to_all: null buffer for non-zero bytes_per_peer");
+  }
 
-  const auto* src = static_cast<const uint8_t*>(send_buf);
+  const size_t total_bytes = static_cast<size_t>(world_size_) * bytes_per_peer;
+  const auto* src_raw = static_cast<const uint8_t*>(send_buf);
   auto* dst = static_cast<uint8_t*>(recv_buf);
+
+  // Guard in-place / overlapping send_buf and recv_buf against overwriting unread peer slices.
+  const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src_raw);
+  const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst);
+  const bool overlaps = (s_lo < d_lo + total_bytes) && (d_lo < s_lo + total_bytes);
+  std::vector<uint8_t> staged;
+  const uint8_t* src = src_raw;
+  if (overlaps && world_size_ > 1) {
+    staged.assign(src_raw, src_raw + total_bytes);
+    src = staged.data();
+  }
 
   // Self slice copy
   std::memmove(
@@ -781,8 +800,43 @@ void Communicator::all_to_all_v(
     const size_t* recv_counts,
     const size_t* recv_displs) {
   ++stats_.collective_calls;
-  const auto* src = static_cast<const uint8_t*>(send_buf);
+  if (world_size_ <= 0) return;
+  if (!send_counts || !send_displs || !recv_counts || !recv_displs) {
+    throw std::invalid_argument("miniccl all_to_all_v: counts/displs arrays must be non-null");
+  }
+
+  const auto* src_raw = static_cast<const uint8_t*>(send_buf);
   auto* dst = static_cast<uint8_t*>(recv_buf);
+
+  size_t max_send_end = 0;
+  size_t max_recv_end = 0;
+  for (int p = 0; p < world_size_; ++p) {
+    const size_t sc = send_counts[static_cast<size_t>(p)];
+    const size_t rc = recv_counts[static_cast<size_t>(p)];
+    if (sc > 0) {
+      if (src_raw == nullptr) {
+        throw std::invalid_argument("miniccl all_to_all_v: send_buf is null with non-zero count");
+      }
+      max_send_end = std::max(max_send_end, send_displs[static_cast<size_t>(p)] + sc);
+    }
+    if (rc > 0) {
+      if (dst == nullptr) {
+        throw std::invalid_argument("miniccl all_to_all_v: recv_buf is null with non-zero count");
+      }
+      max_recv_end = std::max(max_recv_end, recv_displs[static_cast<size_t>(p)] + rc);
+    }
+  }
+
+  std::vector<uint8_t> staged;
+  const uint8_t* src = src_raw;
+  if (world_size_ > 1 && max_send_end > 0 && max_recv_end > 0) {
+    const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src_raw);
+    const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst);
+    if ((s_lo < d_lo + max_recv_end) && (d_lo < s_lo + max_send_end)) {
+      staged.assign(src_raw, src_raw + max_send_end);
+      src = staged.data();
+    }
+  }
 
   const size_t self_r = static_cast<size_t>(rank_);
   if (send_counts[self_r] != recv_counts[self_r]) {
@@ -798,14 +852,10 @@ void Communicator::all_to_all_v(
     const size_t sc = send_counts[static_cast<size_t>(peer_dst)];
     const size_t rc = recv_counts[static_cast<size_t>(peer_src)];
     if (sc == 0 && rc == 0) continue;
-    sendrecv(
-        src + send_displs[static_cast<size_t>(peer_dst)],
-        sc,
-        peer_dst,
-        dst + recv_displs[static_cast<size_t>(peer_src)],
-        rc,
-        peer_src,
-        kTagAllToAllV);
+    // Guard pointer arithmetic when sc == 0 or rc == 0 (avoid nullptr + offset UB).
+    const uint8_t* s_ptr = (sc > 0) ? (src + send_displs[static_cast<size_t>(peer_dst)]) : nullptr;
+    uint8_t* r_ptr = (rc > 0) ? (dst + recv_displs[static_cast<size_t>(peer_src)]) : nullptr;
+    sendrecv(s_ptr, sc, peer_dst, r_ptr, rc, peer_src, kTagAllToAllV);
   }
 }
 
