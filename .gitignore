@@ -1,0 +1,30 @@
+# Build directories
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Temporary checkpoints, weights, scratch
+tmp/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+compile_commands.json
